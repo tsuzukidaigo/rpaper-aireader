@@ -1,0 +1,27 @@
+# FastAPI
+fastapi==0.115.4
+uvicorn[standard]==0.32.0
+python-multipart==0.0.12
+
+# PDF Processing
+docling==2.5.0
+
+# Embeddings & Reranking
+FlagEmbedding==1.2.11
+sentence-transformers==3.3.1
+
+# Vector Database
+chromadb==0.5.15
+langchain==0.3.7
+langchain-chroma==0.1.4
+langchain-community==0.3.5
+
+# LLM Integration
+openai==1.54.4
+transformers==4.46.3
+torch==2.5.1
+
+# Utilities
+python-dotenv==1.0.1
+pydantic==2.9.2
+pydantic-settings==2.6.1

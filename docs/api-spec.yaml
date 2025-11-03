@@ -1,0 +1,598 @@
+openapi: 3.0.3
+info:
+  title: rpaper-aireader API
+  description: |
+    研究論文PDF向けAI読解支援ツールのREST API仕様。
+    
+    **主要機能**:
+    - PDFアップロード・管理
+    - RAGによる質問応答
+    - ストリーミング応答（WebSocket）
+    - 引用元メタデータ取得
+  version: 1.0.0
+  contact:
+    name: rpaper-aireader
+  license:
+    name: Apache 2.0
+
+servers:
+  - url: http://localhost:8080
+    description: ローカル開発環境
+
+tags:
+  - name: PDF Management
+    description: PDF操作（アップロード・削除・情報取得）
+  - name: Query
+    description: 質問応答
+  - name: WebSocket
+    description: リアルタイムストリーミング
+
+paths:
+  /api/upload:
+    post:
+      tags:
+        - PDF Management
+      summary: PDFアップロード
+      description: |
+        PDFをアップロードし、解析・チャンク化・埋め込み生成を実行。
+        
+        **処理フロー**:
+        1. Doclingでパース
+        2. HybridChunkerでチャンク化
+        3. BGE-M3で埋め込み生成
+        4. Chromaに保存
+        
+        **処理時間**: 10ページ論文で約17秒
+      operationId: uploadPdf
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: PDFファイル（最大50MB）
+      responses:
+        '200':
+          description: アップロード成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponse'
+              example:
+                pdf_id: "a3f5c8d9-1234-5678-90ab-cdef12345678"
+                filename: "paper.pdf"
+                pages: 12
+                chunks: 45
+                status: "indexed"
+                processing_time: 16.8
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          description: ファイルサイズ超過
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/pdfs:
+    get:
+      tags:
+        - PDF Management
+      summary: PDF一覧取得
+      description: アップロード済みPDFの一覧を取得
+      operationId: listPdfs
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pdfs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PdfInfo'
+              example:
+                pdfs:
+                  - pdf_id: "a3f5c8d9-1234-5678-90ab-cdef12345678"
+                    filename: "paper.pdf"
+                    pages: 12
+                    upload_date: "2025-10-30T12:34:56Z"
+                  - pdf_id: "b4e6d9f0-2345-6789-01bc-def123456789"
+                    filename: "report.pdf"
+                    pages: 8
+                    upload_date: "2025-10-29T08:15:30Z"
+
+  /api/pdf/{pdf_id}:
+    get:
+      tags:
+        - PDF Management
+      summary: PDF詳細情報取得
+      operationId: getPdfMetadata
+      parameters:
+        - $ref: '#/components/parameters/PdfId'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PdfMetadata'
+              example:
+                pdf_id: "a3f5c8d9-1234-5678-90ab-cdef12345678"
+                filename: "paper.pdf"
+                pages: 12
+                chunks: 45
+                upload_date: "2025-10-30T12:34:56Z"
+                file_size: 2457600
+                sections:
+                  - name: "Abstract"
+                    page: 1
+                  - name: "Introduction"
+                    page: 2
+                  - name: "Methods"
+                    page: 4
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      tags:
+        - PDF Management
+      summary: PDF削除
+      description: PDFとそのチャンクをVector DBから削除
+      operationId: deletePdf
+      parameters:
+        - $ref: '#/components/parameters/PdfId'
+      responses:
+        '204':
+          description: 削除成功
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/query:
+    post:
+      tags:
+        - Query
+      summary: 質問応答（同期）
+      description: |
+        PDFに対して質問し、RAGで回答を生成。
+        
+        **処理フロー**:
+        1. BGE-M3でクエリ埋め込み
+        2. Chromaで類似検索（top-k=12）
+        3. BGE-Rerankerで再ランク（top-n=6）
+        4. gpt-oss-20bで回答生成
+        
+        **処理時間**: 5-7秒
+      operationId: queryPdf
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryRequest'
+            example:
+              question: "この研究の主要な貢献は何ですか？"
+              pdf_id: "a3f5c8d9-1234-5678-90ab-cdef12345678"
+              context: "提案手法では、従来の～"
+      responses:
+        '200':
+          description: 回答生成成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryResponse'
+              example:
+                answer: |
+                  **要点**: 本研究の主要な貢献は、Transformer-XLアーキテクチャの改良により、長文理解性能を30%向上させたことです。
+                  
+                  **補足**:
+                  - セグメント間の再帰的メカニズムを導入
+                  - 相対位置エンコーディングの最適化
+                  - 計算効率を維持しながら文脈長を8倍に拡張
+                  
+                  **引用**: [p3, p5, p7]
+                sources:
+                  - text: "We propose a novel recurrent mechanism..."
+                    page: 3
+                    section: "Methods"
+                    score: 0.92
+                  - text: "Experimental results show 30% improvement..."
+                    page: 5
+                    section: "Results"
+                    score: 0.88
+                metrics:
+                  embedding_time: 0.2
+                  retrieval_time: 0.5
+                  rerank_time: 1.0
+                  generation_time: 4.3
+                  total_time: 6.0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: PDF not found
+        '503':
+          description: LLMサービス利用不可
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/translate:
+    post:
+      tags:
+        - Query
+      summary: 選択テキスト翻訳
+      description: PDFから選択したテキストを日本語に翻訳
+      operationId: translateText
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - text
+                - pdf_id
+              properties:
+                text:
+                  type: string
+                  description: 翻訳対象テキスト
+                pdf_id:
+                  type: string
+                  description: PDF ID
+                target_language:
+                  type: string
+                  default: "ja"
+                  description: 翻訳先言語
+            example:
+              text: "We propose a novel approach to..."
+              pdf_id: "a3f5c8d9-1234-5678-90ab-cdef12345678"
+              target_language: "ja"
+      responses:
+        '200':
+          description: 翻訳成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  original:
+                    type: string
+                  translated:
+                    type: string
+              example:
+                original: "We propose a novel approach to..."
+                translated: "私たちは、～に対する新しいアプローチを提案します..."
+
+  /api/summarize:
+    post:
+      tags:
+        - Query
+      summary: セクション要約
+      description: 指定セクションまたは全体を要約
+      operationId: summarizeSection
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - pdf_id
+              properties:
+                pdf_id:
+                  type: string
+                section:
+                  type: string
+                  description: セクション名（省略時は全体）
+                detail_level:
+                  type: string
+                  enum: [brief, detailed]
+                  default: brief
+            example:
+              pdf_id: "a3f5c8d9-1234-5678-90ab-cdef12345678"
+              section: "Methods"
+              detail_level: "detailed"
+      responses:
+        '200':
+          description: 要約生成成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  section:
+                    type: string
+                  summary:
+                    type: string
+                  key_points:
+                    type: array
+                    items:
+                      type: string
+
+  /ws/stream:
+    get:
+      tags:
+        - WebSocket
+      summary: ストリーミング回答（WebSocket）
+      description: |
+        WebSocketで回答をリアルタイムストリーミング。
+        
+        **接続フロー**:
+        1. WebSocket接続: `ws://localhost:8080/ws/stream`
+        2. クライアント送信: `{"question": "...", "pdf_id": "..."}`
+        3. サーバーストリーミング:
+           - `{"type": "token", "data": "回"}`
+           - `{"type": "token", "data": "答"}`
+           - ...
+           - `{"type": "sources", "data": [...]}`
+           - `{"type": "done"}`
+      parameters:
+        - name: Connection
+          in: header
+          required: true
+          schema:
+            type: string
+            enum: [Upgrade]
+        - name: Upgrade
+          in: header
+          required: true
+          schema:
+            type: string
+            enum: [websocket]
+      responses:
+        '101':
+          description: WebSocket接続確立
+        '400':
+          description: 不正なリクエスト
+
+components:
+  schemas:
+    UploadResponse:
+      type: object
+      required:
+        - pdf_id
+        - filename
+        - pages
+        - chunks
+        - status
+      properties:
+        pdf_id:
+          type: string
+          format: uuid
+          description: 生成されたPDF ID
+        filename:
+          type: string
+          description: 元のファイル名
+        pages:
+          type: integer
+          description: ページ数
+        chunks:
+          type: integer
+          description: 生成されたチャンク数
+        status:
+          type: string
+          enum: [indexed, failed]
+          description: インデックス状態
+        processing_time:
+          type: number
+          format: float
+          description: 処理時間（秒）
+
+    QueryRequest:
+      type: object
+      required:
+        - question
+        - pdf_id
+      properties:
+        question:
+          type: string
+          description: 質問文
+          minLength: 1
+          maxLength: 1000
+        pdf_id:
+          type: string
+          format: uuid
+          description: 対象PDF ID
+        context:
+          type: string
+          description: 選択テキスト（追加文脈）
+        top_k:
+          type: integer
+          default: 12
+          description: 検索結果数
+        top_n:
+          type: integer
+          default: 6
+          description: Rerank後の件数
+
+    QueryResponse:
+      type: object
+      required:
+        - answer
+        - sources
+      properties:
+        answer:
+          type: string
+          description: 生成された回答
+        sources:
+          type: array
+          description: 引用元
+          items:
+            $ref: '#/components/schemas/Source'
+        metrics:
+          $ref: '#/components/schemas/QueryMetrics'
+
+    Source:
+      type: object
+      required:
+        - text
+        - page
+        - score
+      properties:
+        text:
+          type: string
+          description: 引用テキスト
+        page:
+          type: integer
+          description: ページ番号
+        section:
+          type: string
+          description: セクション名
+        score:
+          type: number
+          format: float
+          description: 関連度スコア (0-1)
+
+    QueryMetrics:
+      type: object
+      properties:
+        embedding_time:
+          type: number
+          format: float
+        retrieval_time:
+          type: number
+          format: float
+        rerank_time:
+          type: number
+          format: float
+        generation_time:
+          type: number
+          format: float
+        total_time:
+          type: number
+          format: float
+
+    PdfInfo:
+      type: object
+      properties:
+        pdf_id:
+          type: string
+          format: uuid
+        filename:
+          type: string
+        pages:
+          type: integer
+        upload_date:
+          type: string
+          format: date-time
+        title:
+          type: string
+          nullable: true
+        authors:
+          type: array
+          items:
+            type: string
+          nullable: true
+        size:
+          type: integer
+          description: ファイルサイズ（バイト数）
+
+    PdfMetadata:
+      allOf:
+        - $ref: '#/components/schemas/PdfInfo'
+        - type: object
+          properties:
+            chunks:
+              type: integer
+            sections:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  page:
+                    type: integer
+
+    Error:
+      type: object
+      required:
+        - error
+        - message
+      properties:
+        error:
+          type: string
+          description: エラー種別
+        message:
+          type: string
+          description: エラーメッセージ
+        details:
+          type: object
+          additionalProperties: true
+
+  parameters:
+    PdfId:
+      name: pdf_id
+      in: path
+      required: true
+      description: PDF識別子
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: 不正なリクエスト
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "ValidationError"
+            message: "question is required"
+
+    NotFound:
+      description: リソースが見つからない
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "NotFound"
+            message: "PDF not found"
+
+    InternalServerError:
+      description: サーバーエラー
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "InternalServerError"
+            message: "An unexpected error occurred"
+
+  securitySchemes: {}
+
+# macOS環境向けの補足
+x-deployment-notes: |
+  ## macOS (Mac Studio) デプロイ
+  
+  ### 起動コマンド
+  ```bash
+  # Backend
+  uvicorn main:app --host 0.0.0.0 --port 8080
+  
+  # vLLM (別ターミナル)
+  vllm serve openai/gpt-oss-20b --port 8000 --device mps
+  ```
+  
+  ### CORS設定
+  ローカル開発ではCORSを許可:
+  ```python
+  app.add_middleware(
+      CORSMiddleware,
+      allow_origins=["http://localhost:3000"],
+      allow_methods=["*"],
+  )
+  ```
